@@ -35,6 +35,7 @@ jobs:
           for i in {1..45}; do docker exec cass cqlsh -e 'SHOW VERSION' && break; sleep 3; done
           docker exec cass cqlsh -e "CREATE KEYSPACE demo WITH replication={'class':'SimpleStrategy','replication_factor':1}; CREATE TABLE demo.events (id int PRIMARY KEY, msg text); INSERT INTO demo.events (id,msg) VALUES (1,'hello'); SELECT * FROM demo.events;"
           docker exec cass nodetool flush demo
+          for i in {1..12}; do echo "SELECT msg FROM demo.events WHERE id=1;"; done | docker exec -i cass cqlsh
           curl -fsS localhost:9404/metrics > /tmp/metrics
           grep -E '^cassandra_' /tmp/metrics | grep -E 'demo|hints|pending|dropped|storage_load|node_mode' | head -40
       - name: Import dashboard and run every panel query in OpenObserve
@@ -51,7 +52,7 @@ jobs:
           r.raise_for_status()
           obj=r.json(); print(list(obj),flush=True)
           open('/tmp/imported.json','w').write(r.text)
-          for attempt in range(18):
+          for attempt in range(7):
               missing=[]
               for tab in d['tabs']:
                   for p in tab['panels']:
