@@ -1,0 +1,74 @@
+name: Verify Cassandra dashboard
+on:
+  push:
+    branches: [verify/cassandra-dashboard-live]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start Cassandra, OpenObserve and Prometheus
+        shell: bash
+        run: |
+          set -euxo pipefail
+          docker network create observe
+          docker run -d --name observe --network observe -p 127.0.0.1:5080:5080 -e ZO_ROOT_USER_EMAIL=root@example.com -e ZO_ROOT_USER_PASSWORD=local-check-only public.ecr.aws/zinclabs/openobserve:v1.2.0
+          curl -fsSL --retry 3 https://repo.maven.apache.org/maven2/io/prometheus/jmx/jmx_prometheus_javaagent/1.2.0/jmx_prometheus_javaagent-1.2.0.jar -o /tmp/agent.jar
+          docker run -d --name cass --network observe -p 127.0.0.1:9404:9404 -e MAX_HEAP_SIZE=768M -e HEAP_NEWSIZE=128M -e JVM_EXTRA_OPTS="-javaagent:/agent.jar=9404:/exporter.yaml" -v /tmp/agent.jar:/agent.jar:ro -v "$PWD/Cassandra/jmx-exporter.yaml:/exporter.yaml:ro" cassandra:4.1
+          cat >/tmp/prom.yml <<'EOF'
+          global:
+            scrape_interval: 5s
+          scrape_configs:
+            - job_name: cassandra
+              static_configs:
+                - targets: ['cass:9404']
+          remote_write:
+            - url: http://observe:5080/api/default/prometheus/api/v1/write
+              basic_auth:
+                username: root@example.com
+                password: local-check-only
+          EOF
+          docker run -d --name prom --network observe -v /tmp/prom.yml:/etc/prometheus/prometheus.yml:ro prom/prometheus:v3.4.1
+          for i in {1..45}; do docker exec cass cqlsh -e 'SHOW VERSION' && break; sleep 3; done
+          docker exec cass cqlsh -e "CREATE KEYSPACE demo WITH replication={'class':'SimpleStrategy','replication_factor':1}; CREATE TABLE demo.events (id int PRIMARY KEY, msg text); INSERT INTO demo.events (id,msg) VALUES (1,'hello'); SELECT * FROM demo.events;"
+          docker exec cass nodetool flush demo
+          curl -fsS localhost:9404/metrics > /tmp/metrics
+          grep -E '^cassandra_' /tmp/metrics | grep -E 'demo|hints|pending|dropped|storage_load|node_mode' | head -40
+      - name: Import dashboard and run every panel query in OpenObserve
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json, requests, time
+          base='http://127.0.0.1:5080/api/default'
+          s=requests.Session()
+          s.auth=('root@example.com','local-check-only')
+          d=json.load(open('Cassandra/Apache Cassandra.dashboard.json'))
+          r=s.post(base+'/dashboards',json=d)
+          print(r.status_code,r.text[:500],flush=True)
+          r.raise_for_status()
+          for attempt in range(18):
+              missing=[]
+              for tab in d['tabs']:
+                  for p in tab['panels']:
+                      q=p['queries'][0]['query'].replace('$keyspace','demo')
+                      end=int(time.time())
+                      r=s.get(base+'/prometheus/api/v1/query_range',params=dict(query=q,start=end-240,end=end,step=5))
+                      r.raise_for_status()
+                      series=r.json()['data']['result']
+                      if not series or ('latency' in p['title'] and not any(float(v)>0 for row in series for _,v in row['values'])):
+                          missing.append(p['title'])
+                      else:
+                          print(p['title'],series[0]['metric'],series[0]['values'][-1],flush=True)
+              if not missing: break
+              print('Waiting for',missing,flush=True)
+              time.sleep(8)
+          assert not missing,missing
+          PY
+      - if: failure()
+        run: |
+          docker logs cass --tail 25 || true
+          docker logs observe --tail 15 || true
+          docker logs prom --tail 10 || true
