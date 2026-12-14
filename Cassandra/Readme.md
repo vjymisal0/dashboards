@@ -1,7 +1,7 @@
 # Apache Cassandra
 
 Import **Apache Cassandra.dashboard.json** from the OpenObserve Dashboards page.
-The **Cluster** tab shows scrape availability, Cassandra operation mode, disk
+The **Cluster** tab shows ring member counts by state, Cassandra operation mode, disk
 load, pending compactions, dropped mutations and hints written. **Table latency**
 shows the node-local p50 and p99 for reads and writes in milliseconds. Use the
 keyspace selector to narrow the table series.
@@ -20,7 +20,7 @@ keyspace selector to narrow the table series.
 2. Scrape each node's exporter with a Prometheus job named `cassandra`. Use the
    node addresses as targets so that the `instance` label identifies the node.
    Configure [Prometheus remote write](https://openobserve.ai/docs/ingestion/metrics/prometheus/)
-   to send these metrics, including Prometheus's own `up` series, to OpenObserve.
+   to send these metrics to OpenObserve.
 
    ```yaml
    scrape_configs:
@@ -35,6 +35,6 @@ keyspace selector to narrow the table series.
    least two scrapes. A healthy idle cluster can report zero dropped mutations
    and zero hints.
 
-Scrape availability measures the path from Prometheus to the node's exporter.
-The operation-mode panel shows Cassandra's own state while the node can be
-scraped. Latency percentiles are reported separately for each node and table.
+Each reporting node supplies its own view of up and down ring members. The
+operation-mode panel shows the local Cassandra state while a node can be
+scraped. A single stopped node cannot report its own outage. Latency percentiles are reported separately for each node and table.
