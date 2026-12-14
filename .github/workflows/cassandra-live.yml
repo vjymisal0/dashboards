@@ -16,7 +16,7 @@ jobs:
           set -euxo pipefail
           docker network create observe
           docker run -d --name observe --network observe -p 127.0.0.1:5080:5080 -e ZO_ROOT_USER_EMAIL=root@example.com -e ZO_ROOT_USER_PASSWORD=local-check-only public.ecr.aws/zinclabs/openobserve:v1.2.0
-          curl -fsSL --retry 3 https://repo.maven.apache.org/maven2/io/prometheus/jmx/jmx_prometheus_javaagent/1.2.0/jmx_prometheus_javaagent-1.2.0.jar -o /tmp/agent.jar
+          curl -fsSL --retry 3 https://github.com/prometheus/jmx_exporter/releases/download/1.2.0/jmx_prometheus_javaagent-1.2.0.jar -o /tmp/agent.jar
           docker run -d --name cass --network observe -p 127.0.0.1:9404:9404 -e MAX_HEAP_SIZE=768M -e HEAP_NEWSIZE=128M -e JVM_EXTRA_OPTS="-javaagent:/agent.jar=9404:/exporter.yaml" -v /tmp/agent.jar:/agent.jar:ro -v "$PWD/Cassandra/jmx-exporter.yaml:/exporter.yaml:ro" cassandra:4.1
           cat >/tmp/prom.yml <<'EOF'
           global:
@@ -49,6 +49,8 @@ jobs:
           r=s.post(base+'/dashboards',json=d)
           print(r.status_code,r.text[:500],flush=True)
           r.raise_for_status()
+          obj=r.json(); print(list(obj),flush=True)
+          open('/tmp/imported.json','w').write(r.text)
           for attempt in range(18):
               missing=[]
               for tab in d['tabs']:
@@ -67,6 +69,37 @@ jobs:
               time.sleep(8)
           assert not missing,missing
           PY
+      - name: Render the imported dashboard in Chrome
+        run: |
+          pip -q install playwright
+          python - <<'PY'
+          import json, shutil
+          from playwright.sync_api import sync_playwright
+          with sync_playwright() as pw:
+              chrome=pw.chromium.launch(executable_path=shutil.which("google-chrome"),args=["--no-sandbox"])
+              page=chrome.new_page(viewport={"width":1680,"height":1050})
+              page.goto("http://localhost:5080/web/")
+              internal=page.locator('[data-test="login-as-internal-user"]')
+              if internal.is_visible(): internal.click()
+              page.locator('input[type=email]').fill("root@example.com")
+              page.locator('input[type=password]').fill("local-check-only")
+              page.locator('[data-test="login-sign-in"]').click()
+              page.wait_for_url(lambda url: '/login' not in url)
+              page.goto('http://localhost:5080/web/dashboards?org_identifier=default')
+              try:
+                  page.get_by_text("Apache Cassandra",exact=True).first.click()
+                  page.get_by_text("Pending compactions",exact=True).first.wait_for()
+                  page.wait_for_timeout(10000)
+                  print(page.locator("body").inner_text()[:3500])
+                  page.screenshot(path="/tmp/cassandra.png")
+              finally:
+                  print(page.url, page.locator("body").inner_text()[:2000])
+              chrome.close()
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dashboard-preview
+          path: /tmp/cassandra.png
       - if: failure()
         run: |
           docker logs cass --tail 25 || true
